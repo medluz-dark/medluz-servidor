@@ -1,0 +1,11 @@
+# Blueprint do Render (plano gratuito) — publicar o servidor MedLuz
+services:
+  - type: web
+    name: medluz-servidor
+    runtime: python
+    plan: free
+    buildCommand: "true"
+    startCommand: "python3 servidor.py"
+    envVars:
+      - key: MEDLUZ_MASTER_TOKEN
+        generateValue: true
