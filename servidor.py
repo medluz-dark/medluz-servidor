@@ -32,8 +32,35 @@ Persistência das licenças (Render Free apaga o SQLite ao reiniciar):
   a assinatura das chaves já emitidas para fins de recuperação (chaves já
   presentes no DB continuam validando pela consulta ao banco). Mantenha o
   segredo estável e guardado fora do servidor.
+
+Multi-cidade (Medina + Itaobim):
+  Cada cliente tem um `slug` único (minúsculas, sem acento). Na inicialização
+  são semeados, se ausentes, os clientes slug "medina" (Prefeitura Municipal
+  de Medina/MG) e "itaobim" (Prefeitura Municipal de Itaobim/MG); clientes
+  antigos sem slug recebem um derivado do nome (ex.: "Teste Smart Nerd" ->
+  "teste-smart-nerd"). Solicitações têm cliente_id (as antigas vão para
+  Medina) e o POST do morador aceita `cidade` = slug (ausente = "medina",
+  compatível com apps antigos; slug inexistente = 400). Protocolo de Medina
+  mantém o formato ML-AAAAMMDD-NNNN; outras cidades ganham prefixo com o
+  slug, ex.: ML-ITAOBIM-AAAAMMDD-NNNN.
+  O Master é escopado pela licença: listar/detalhar/atualizar solicitações
+  exige X-Master-Token + X-Licenca-Chave + X-Aparelho-Id e só enxerga o
+  cliente da licença (token sozinho = 403; solicitação de outra cidade =
+  404). A consulta pública por protocolo (morador, sem cabeçalhos do
+  Master) continua como antes. A config é por cidade (chave
+  "config:<slug>" na tabela config; a config antiga vira a de Medina e uma
+  cidade sem config própria herda a de Medina até a primeira edição):
+  GET /api/config?cidade=slug é público (ausente/desconhecida = Medina);
+  PUT aceita admin (qualquer cidade) ou Master com licença (só a sua;
+  sem ?cidade=, o Master edita a própria cidade).
+  Risco residual da perda do DB: os seeds são recriados com ids novos, então
+  uma licença recuperada pela assinatura pode apontar para um cliente
+  placeholder (ou, no pior caso, para o seed que ocupar o id embutido na
+  chave) e o Master ficaria escopado nele. Importe o backup logo após a
+  perda, antes de validar licenças, para restaurar ids/slugs corretos.
 """
 import copy, hashlib, hmac, json, os, re, secrets, sqlite3, sys, threading
+import unicodedata
 from datetime import date, datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs, unquote
@@ -77,11 +104,71 @@ def db():
     conn.row_factory = sqlite3.Row
     return conn
 
+# ---------------------------------------------------------------------------
+# Multi-cidade: slug do cliente (identificador da cidade nos apps)
+# ---------------------------------------------------------------------------
+_RE_SLUG_CLIENTE = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
+SLUG_PADRAO = "medina"
+CLIENTES_SEED = (
+    {"nome": "Prefeitura Municipal de Medina", "cidade": "Medina",
+     "uf": "MG", "slug": "medina"},
+    {"nome": "Prefeitura Municipal de Itaobim", "cidade": "Itaobim",
+     "uf": "MG", "slug": "itaobim"},
+)
+
+def slugify(texto):
+    """Minúsculas, sem acento, só [a-z0-9-]. '' se nada sobrar."""
+    s = unicodedata.normalize("NFKD", str(texto or ""))
+    s = "".join(ch for ch in s if not unicodedata.combining(ch))
+    s = re.sub(r"[^a-z0-9]+", "-", s.lower()).strip("-")
+    return s[:60].strip("-")
+
+def _slug_derivado(nome, cidade=""):
+    """Slug a partir do nome (sem o prefixo de prefeitura, para
+    'Prefeitura Municipal de Medina' virar 'medina'); cai para a cidade
+    quando o nome não rende slug útil."""
+    base = slugify(nome)
+    for prefixo in ("prefeitura-municipal-de-", "prefeitura-municipal-do-",
+                    "prefeitura-municipal-da-", "prefeitura-de-",
+                    "prefeitura-do-", "prefeitura-da-",
+                    "municipio-de-", "municipio-do-", "municipio-da-"):
+        if base.startswith(prefixo):
+            base = base[len(prefixo):]
+            break
+    if not base or base in ("prefeitura", "prefeitura-municipal",
+                            "municipio"):
+        base = slugify(cidade)
+    return base or "cliente"
+
+def _slug_valido(slug):
+    return isinstance(slug, str) and len(slug) <= 60 \
+        and bool(_RE_SLUG_CLIENTE.match(slug))
+
+def _slug_unico(c, base, excluir_id=None):
+    """base, ou base-2, base-3... até não colidir com outro cliente."""
+    slug, n = base, 2
+    while True:
+        row = c.execute("SELECT id FROM clientes WHERE slug=?",
+                        (slug,)).fetchone()
+        if row is None or row["id"] == excluir_id:
+            return slug
+        slug = f"{base}-{n}"
+        n += 1
+
+def _cliente_por_slug(c, slug):
+    return c.execute("SELECT * FROM clientes WHERE slug=?",
+                     (slug,)).fetchone()
+
+def _normalizar_slug_param(valor):
+    """Slug vindo de query/body: strip + minúsculas; '' se ausente/vazio."""
+    return str(valor or "").strip().lower()
+
 def init_db():
     with db() as c:
         c.execute("""CREATE TABLE IF NOT EXISTS solicitacoes(
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             protocolo TEXT UNIQUE NOT NULL,
+            cliente_id INTEGER REFERENCES clientes(id),
             rua TEXT NOT NULL, numero TEXT, bairro TEXT NOT NULL,
             referencia TEXT, tipo TEXT NOT NULL,
             nome TEXT NOT NULL, telefone TEXT NOT NULL,
@@ -95,6 +182,7 @@ def init_db():
             nome TEXT NOT NULL, cidade TEXT NOT NULL DEFAULT '',
             uf TEXT NOT NULL DEFAULT '', contato TEXT NOT NULL DEFAULT '',
             observacoes TEXT NOT NULL DEFAULT '',
+            slug TEXT,
             criado_em TEXT NOT NULL)""")
         c.execute("""CREATE TABLE IF NOT EXISTS licencas(
             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -114,13 +202,74 @@ def init_db():
                   "ON licencas(cliente_id)")
         c.execute("CREATE INDEX IF NOT EXISTS idx_aparelhos_licenca "
                   "ON aparelhos(licenca_id)")
+        _migrar_multi_cidade(c)
 
-def carregar_config():
-    """Config atual mesclada sobre o padrão (garante todos os campos)."""
+def _colunas(c, tabela):
+    return {r["name"] for r in c.execute(f"PRAGMA table_info({tabela})")}
+
+def _migrar_multi_cidade(c):
+    """Migração idempotente: colunas slug/cliente_id, slug derivado para
+    clientes antigos, seed Medina/Itaobim, solicitações antigas para
+    Medina e config legada ('config') virando a de Medina."""
+    if "slug" not in _colunas(c, "clientes"):
+        c.execute("ALTER TABLE clientes ADD COLUMN slug TEXT")
+    if "cliente_id" not in _colunas(c, "solicitacoes"):
+        c.execute("ALTER TABLE solicitacoes ADD COLUMN cliente_id INTEGER "
+                  "REFERENCES clientes(id)")
+    # Slug para quem não tem (ou tem inválido/duplicado), derivado do nome.
+    vistos = set()
+    for row in c.execute("SELECT id,nome,cidade,slug FROM clientes "
+                         "ORDER BY id").fetchall():
+        slug = _normalizar_slug_param(row["slug"])
+        if not _slug_valido(slug) or slug in vistos:
+            slug = _slug_unico(c, _slug_derivado(row["nome"], row["cidade"]),
+                               excluir_id=row["id"])
+            # _slug_unico olha o banco, que ainda pode ter o slug repetido
+            # em linha posterior; o conjunto `vistos` manda no desempate.
+            base, n = slug, 2
+            while slug in vistos:
+                slug = f"{base}-{n}"
+                n += 1
+            c.execute("UPDATE clientes SET slug=? WHERE id=?",
+                      (slug, row["id"]))
+        vistos.add(slug)
+    # Seed idempotente das duas prefeituras atendidas.
+    for seed in CLIENTES_SEED:
+        if _cliente_por_slug(c, seed["slug"]) is None:
+            c.execute(
+                "INSERT INTO clientes(nome,cidade,uf,contato,observacoes,"
+                "slug,criado_em) VALUES(?,?,?,'','',?,?)",
+                (seed["nome"], seed["cidade"], seed["uf"], seed["slug"],
+                 _agora()))
+    c.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_clientes_slug "
+              "ON clientes(slug) WHERE slug IS NOT NULL AND slug<>''")
+    c.execute("CREATE INDEX IF NOT EXISTS idx_solicitacoes_cliente "
+              "ON solicitacoes(cliente_id)")
+    medina = _cliente_por_slug(c, SLUG_PADRAO)
+    if medina is not None:
+        c.execute("UPDATE solicitacoes SET cliente_id=? "
+                  "WHERE cliente_id IS NULL", (medina["id"],))
+    # Config legada (chave 'config') vira a config de Medina.
+    legada = c.execute("SELECT valor FROM config WHERE chave='config'") \
+        .fetchone()
+    if legada is not None:
+        c.execute("INSERT OR IGNORE INTO config(chave,valor) "
+                  "VALUES('config:medina',?)", (legada["valor"],))
+        c.execute("DELETE FROM config WHERE chave='config'")
+
+def carregar_config(slug=SLUG_PADRAO):
+    """Config da cidade mesclada sobre o padrão (garante todos os campos).
+    Cidade sem config própria herda a de Medina (cópia viva até a primeira
+    edição dela); sem nenhuma gravada, vale o padrão."""
     cfg = copy.deepcopy(CONFIG_PADRAO)
+    slug = _normalizar_slug_param(slug) or SLUG_PADRAO
     try:
         with db() as c:
-            r = c.execute("SELECT valor FROM config WHERE chave='config'").fetchone()
+            r = c.execute("SELECT valor FROM config WHERE chave=?",
+                          (f"config:{slug}",)).fetchone()
+            if r is None and slug != SLUG_PADRAO:
+                r = c.execute("SELECT valor FROM config "
+                              "WHERE chave='config:medina'").fetchone()
     except sqlite3.Error:
         return cfg
     if not r:
@@ -140,12 +289,13 @@ def carregar_config():
                 cfg["atualizacao"][chave] = salvo["atualizacao"][chave]
     return cfg
 
-def salvar_config(cfg):
+def salvar_config(cfg, slug=SLUG_PADRAO):
+    slug = _normalizar_slug_param(slug) or SLUG_PADRAO
     with db() as c:
         c.execute(
-            "INSERT INTO config(chave, valor) VALUES('config', ?) "
+            "INSERT INTO config(chave, valor) VALUES(?, ?) "
             "ON CONFLICT(chave) DO UPDATE SET valor=excluded.valor",
-            (json.dumps(cfg, ensure_ascii=False),))
+            (f"config:{slug}", json.dumps(cfg, ensure_ascii=False)))
 
 def _texto(valor, campo, maximo, minimo=0):
     if not isinstance(valor, str) or not (minimo <= len(valor) <= maximo) \
@@ -228,11 +378,21 @@ def _validar_atualizacao(atual, valor):
         atu["obrigatoria"] = valor["obrigatoria"]
     return atu
 
+_SQL_SOLICITACAO = """SELECT s.*, cl.slug AS cidade,
+    cl.nome AS cliente_nome
+    FROM solicitacoes s LEFT JOIN clientes cl ON cl.id = s.cliente_id"""
+
 def row_dict(r, com_foto=False):
     d = dict(r)
     d["tem_foto"] = bool(d.get("foto"))
     if not com_foto:
         d.pop("foto", None)
+    # Cidade da solicitação = slug do cliente (contrato com os apps).
+    if not d.get("cidade"):
+        d["cidade"] = SLUG_PADRAO
+    d.setdefault("cliente_id", None)
+    if not d.get("cliente_nome"):
+        d["cliente_nome"] = ""
     return d
 
 # ---------------------------------------------------------------------------
@@ -346,6 +506,7 @@ def _dias_restantes(validade_iso):
     return (d - _hoje()).days if d else None
 
 _SQL_LICENCA = """SELECT l.*, cl.nome AS cliente_nome, cl.cidade AS cidade,
+    cl.slug AS cliente_slug, cl.uf AS cliente_uf,
     (SELECT COUNT(*) FROM aparelhos a WHERE a.licenca_id = l.id)
         AS aparelhos_usados
     FROM licencas l LEFT JOIN clientes cl ON cl.id = l.cliente_id"""
@@ -355,7 +516,10 @@ def _licenca_publica(row):
         "id": row["id"], "chave": row["chave"],
         "cliente_id": row["cliente_id"],
         "cliente_nome": row["cliente_nome"] or "",
+        "cliente_slug": row["cliente_slug"] or "",
+        "slug": row["cliente_slug"] or "",
         "cidade": row["cidade"] or "",
+        "uf": row["cliente_uf"] or "",
         "validade": row["validade"],
         "dias_restantes": _dias_restantes(row["validade"]),
         "limite_aparelhos": row["limite_aparelhos"],
@@ -372,6 +536,7 @@ def _cliente_publico(c, row):
         "SELECT COUNT(*) n FROM licencas WHERE cliente_id=? "
         "AND status='ativa' AND validade>=?", (row["id"], hoje)).fetchone()["n"]
     return {"id": row["id"], "nome": row["nome"], "cidade": row["cidade"],
+            "slug": row["slug"] or "",
             "uf": row["uf"], "contato": row["contato"],
             "observacoes": row["observacoes"], "criado_em": row["criado_em"],
             "licencas_ativas": ativas, "licencas_total": total}
@@ -380,12 +545,16 @@ def _buscar_licenca(c, licenca_id):
     return c.execute(_SQL_LICENCA + " WHERE l.id=?", (licenca_id,)).fetchone()
 
 def _garantir_cliente_placeholder(c, cliente_id):
+    if c.execute("SELECT 1 FROM clientes WHERE id=?",
+                 (cliente_id,)).fetchone() is not None:
+        return
+    slug = _slug_unico(c, f"cliente-{cliente_id}")
     c.execute(
         "INSERT OR IGNORE INTO clientes(id,nome,cidade,uf,contato,observacoes,"
-        "criado_em) VALUES(?,?, '', '', '', ?, ?)",
+        "slug,criado_em) VALUES(?,?, '', '', '', ?, ?, ?)",
         (cliente_id, f"Cliente {cliente_id}",
          "Recuperado automaticamente de chave assinada após perda do banco; "
-         "atualize o cadastro.", _agora()))
+         "atualize o cadastro.", slug, _agora()))
 
 def validar_licenca(chave, aparelho_id, aparelho_nome=""):
     """Valida a chave e registra o aparelho quando permitido.
@@ -431,7 +600,9 @@ def validar_licenca(chave, aparelho_id, aparelho_nome=""):
             "limite_aparelhos": limite,
             "cliente": {"id": row["cliente_id"],
                         "nome": row["cliente_nome"] or "",
-                        "cidade": row["cidade"] or ""},
+                        "cidade": row["cidade"] or "",
+                        "slug": row["cliente_slug"] or "",
+                        "uf": row["cliente_uf"] or ""},
         })
         if status == "vencida":
             resultado["mensagem"] = (
@@ -507,6 +678,16 @@ def _validar_cliente_payload(data, parcial=False):
         campos["uf"] = campos["uf"].upper()
         if not re.match(r"^[A-Z]{2}$", campos["uf"]):
             raise ValueError("campo inválido: uf (use a sigla, ex.: MG)")
+    if "slug" in data:
+        slug = _normalizar_slug_param(
+            _texto(data["slug"], "slug", 60) if data["slug"] is not None
+            else "")
+        if slug:
+            if not _slug_valido(slug):
+                raise ValueError("campo inválido: slug (minúsculas, sem "
+                                 "acento, só letras, números e hífen)")
+            campos["slug"] = slug
+        # slug vazio = ausente (deriva do nome/cidade na criação)
     return campos
 
 def _inteiro(valor, campo):
@@ -524,9 +705,16 @@ def exportar_backup():
                      c.execute("SELECT id,licenca_id,aparelho_id,aparelho_nome,"
                                "ativado_em,ultimo_acesso FROM aparelhos "
                                "ORDER BY id")]
-    return {"versao": 1, "exportado_em": _agora(), "clientes": clientes,
+        solicitacoes = [row_dict(r, com_foto=True) for r in
+                        c.execute(_SQL_SOLICITACAO + " ORDER BY s.id")]
+    # "config" (Medina) mantém compatibilidade com importadores antigos;
+    # "configs" traz a config efetiva de cada cidade/cliente.
+    configs = {cl["slug"]: carregar_config(cl["slug"])
+               for cl in clientes if cl.get("slug")}
+    return {"versao": 2, "exportado_em": _agora(), "clientes": clientes,
             "licencas": licencas, "aparelhos": aparelhos,
-            "config": carregar_config()}
+            "solicitacoes": solicitacoes,
+            "config": carregar_config(SLUG_PADRAO), "configs": configs}
 
 def _texto_backup(item, campo, maximo):
     valor = item.get(campo)
@@ -542,10 +730,13 @@ def importar_backup(backup):
     Linhas inválidas são ignoradas; devolve a contagem do que entrou."""
     if not isinstance(backup, dict):
         raise ValueError("backup deve ser um objeto JSON")
-    for campo in ("clientes", "licencas", "aparelhos"):
+    for campo in ("clientes", "licencas", "aparelhos", "solicitacoes"):
         if campo in backup and not isinstance(backup[campo], list):
             raise ValueError(f"campo inválido no backup: {campo}")
-    importados = {"clientes": 0, "licencas": 0, "aparelhos": 0, "config": 0}
+    if "configs" in backup and not isinstance(backup["configs"], dict):
+        raise ValueError("campo inválido no backup: configs")
+    importados = {"clientes": 0, "licencas": 0, "aparelhos": 0,
+                  "solicitacoes": 0, "config": 0}
     agora = _agora()
     with LOCK:
         with db() as c:
@@ -562,21 +753,43 @@ def importar_backup(backup):
                            _texto_backup(item, "observacoes", 1000))
                 bid = _id_backup(item)
                 criado = _texto_backup(item, "criado_em", 40) or agora
+                slug = _normalizar_slug_param(item.get("slug"))
+                if not _slug_valido(slug):
+                    slug = ""
+                # Mesmo slug em outro id = mesmo cliente (ex.: seed criado
+                # na inicialização vs. cliente do backup): funde no
+                # existente e mapeia o id do backup para ele.
+                dono_slug = _cliente_por_slug(c, slug) if slug else None
+                if dono_slug is not None and dono_slug["id"] != bid:
+                    c.execute(
+                        "UPDATE clientes SET nome=?,cidade=?,uf=?,contato=?,"
+                        "observacoes=? WHERE id=?",
+                        valores + (dono_slug["id"],))
+                    if bid:
+                        mapa_clientes[bid] = dono_slug["id"]
+                    importados["clientes"] += 1
+                    continue
+                if not slug:
+                    # Backup antigo sem slug: deriva único do nome/cidade.
+                    slug = _slug_unico(
+                        c, _slug_derivado(nome, valores[1]),
+                        excluir_id=bid)
                 if bid:
                     c.execute(
                         "INSERT INTO clientes(id,nome,cidade,uf,contato,"
-                        "observacoes,criado_em) VALUES(?,?,?,?,?,?,?) "
+                        "observacoes,slug,criado_em) VALUES(?,?,?,?,?,?,?,?) "
                         "ON CONFLICT(id) DO UPDATE SET nome=excluded.nome,"
                         "cidade=excluded.cidade,uf=excluded.uf,"
                         "contato=excluded.contato,"
-                        "observacoes=excluded.observacoes",
-                        (bid,) + valores + (criado,))
+                        "observacoes=excluded.observacoes,"
+                        "slug=excluded.slug",
+                        (bid,) + valores + (slug, criado))
                     mapa_clientes[bid] = bid
                 else:
                     cur = c.execute(
                         "INSERT INTO clientes(nome,cidade,uf,contato,"
-                        "observacoes,criado_em) VALUES(?,?,?,?,?,?)",
-                        valores + (criado,))
+                        "observacoes,slug,criado_em) VALUES(?,?,?,?,?,?,?)",
+                        valores + (slug, criado))
                     if item.get("id") is not None:
                         mapa_clientes[item["id"]] = cur.lastrowid
                 importados["clientes"] += 1
@@ -685,13 +898,114 @@ def importar_backup(backup):
                         (licenca_id, aparelho_id, nome, ativado, ultimo))
                 importados["aparelhos"] += 1
 
+            medina = _cliente_por_slug(c, SLUG_PADRAO)
+            for item in backup.get("solicitacoes") or []:
+                if not isinstance(item, dict):
+                    continue
+                protocolo = _texto_backup(item, "protocolo", 60).strip()
+                rua = _texto_backup(item, "rua", 200).strip()
+                bairro = _texto_backup(item, "bairro", 120).strip()
+                tipo = _texto_backup(item, "tipo", 40).strip()
+                nome_sol = _texto_backup(item, "nome", 120).strip()
+                telefone = _texto_backup(item, "telefone", 40).strip()
+                if not all((protocolo, rua, bairro, tipo, nome_sol,
+                            telefone)):
+                    continue
+                # Cidade: slug explícito manda; senão cliente_id mapeado;
+                # backup antigo sem nenhum dos dois cai em Medina.
+                cliente_id = None
+                slug_sol = _normalizar_slug_param(item.get("cidade"))
+                if slug_sol:
+                    dono = _cliente_por_slug(c, slug_sol)
+                    if dono is not None:
+                        cliente_id = dono["id"]
+                if cliente_id is None:
+                    ref = item.get("cliente_id")
+                    ref = mapa_clientes.get(ref, ref)
+                    if isinstance(ref, int) and not isinstance(ref, bool) \
+                            and c.execute("SELECT 1 FROM clientes WHERE id=?",
+                                          (ref,)).fetchone() is not None:
+                        cliente_id = ref
+                if cliente_id is None and medina is not None:
+                    cliente_id = medina["id"]
+                status = item.get("status")
+                if status not in STATUS_VALIDOS:
+                    status = "recebida"
+                foto = item.get("foto")
+                if not (isinstance(foto, str)
+                        and foto.startswith("data:image/")
+                        and len(foto) <= 3_000_000):
+                    foto = None
+                def _coord(campo):
+                    valor = item.get(campo)
+                    return valor if isinstance(valor, (int, float)) \
+                        and not isinstance(valor, bool) else None
+                criado = _texto_backup(item, "criado_em", 40) or agora
+                atualizado = _texto_backup(item, "atualizado_em", 40) \
+                    or criado
+                valores_sol = (
+                    protocolo, cliente_id, rua,
+                    _texto_backup(item, "numero", 40), bairro,
+                    _texto_backup(item, "referencia", 300), tipo, nome_sol,
+                    telefone, _coord("latitude"), _coord("longitude"),
+                    foto, status, criado, atualizado)
+                existente = c.execute(
+                    "SELECT id FROM solicitacoes WHERE protocolo=?",
+                    (protocolo,)).fetchone()
+                bid = _id_backup(item)
+                if existente is None and bid:
+                    existente = c.execute(
+                        "SELECT id FROM solicitacoes WHERE id=?",
+                        (bid,)).fetchone()
+                if existente is not None:
+                    c.execute(
+                        "UPDATE solicitacoes SET protocolo=?,cliente_id=?,"
+                        "rua=?,numero=?,bairro=?,referencia=?,tipo=?,nome=?,"
+                        "telefone=?,latitude=?,longitude=?,foto=?,status=?,"
+                        "criado_em=?,atualizado_em=? WHERE id=?",
+                        valores_sol + (existente["id"],))
+                elif bid:
+                    c.execute(
+                        "INSERT INTO solicitacoes(id,protocolo,cliente_id,"
+                        "rua,numero,bairro,referencia,tipo,nome,telefone,"
+                        "latitude,longitude,foto,status,criado_em,"
+                        "atualizado_em) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                        (bid,) + valores_sol)
+                else:
+                    c.execute(
+                        "INSERT INTO solicitacoes(protocolo,cliente_id,rua,"
+                        "numero,bairro,referencia,tipo,nome,telefone,"
+                        "latitude,longitude,foto,status,criado_em,"
+                        "atualizado_em) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                        valores_sol)
+                importados["solicitacoes"] += 1
+
+        # Config antiga (sem cidade) é a de Medina; "configs" por slug
+        # sobrescreve a cidade correspondente quando o cliente existe.
         config = backup.get("config")
         if isinstance(config, dict):
             try:
-                salvar_config(mesclar_config(carregar_config(), config))
-                importados["config"] = 1
+                salvar_config(mesclar_config(
+                    carregar_config(SLUG_PADRAO), config), SLUG_PADRAO)
+                importados["config"] += 1
             except ValueError:
                 pass  # config inválida no backup não bloqueia o restante
+        configs = backup.get("configs")
+        if isinstance(configs, dict):
+            with db() as c:
+                slugs_existentes = {r["slug"] for r in c.execute(
+                    "SELECT slug FROM clientes WHERE slug IS NOT NULL")}
+            for slug_cfg, cfg_backup in configs.items():
+                slug_cfg = _normalizar_slug_param(slug_cfg)
+                if slug_cfg not in slugs_existentes \
+                        or not isinstance(cfg_backup, dict):
+                    continue
+                try:
+                    salvar_config(mesclar_config(
+                        carregar_config(slug_cfg), cfg_backup), slug_cfg)
+                    importados["config"] += 1
+                except ValueError:
+                    pass
     return importados
 
 class Handler(BaseHTTPRequestHandler):
@@ -704,7 +1018,8 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Access-Control-Allow-Origin", "*")
         self.send_header("Access-Control-Allow-Headers",
-                         "Content-Type, X-Master-Token, X-Admin-Token")
+                         "Content-Type, X-Master-Token, X-Admin-Token, "
+                         "X-Licenca-Chave, X-Aparelho-Id, X-Aparelho-Nome")
         self.send_header("Access-Control-Allow-Methods",
                          "GET, POST, PATCH, PUT, DELETE, OPTIONS")
         self.send_header("Content-Length", str(len(body)))
@@ -728,6 +1043,34 @@ class Handler(BaseHTTPRequestHandler):
         enviado = self.headers.get("X-Admin-Token") or ""
         return bool(token) and hmac.compare_digest(
             enviado.encode("utf-8"), token.encode("utf-8"))
+
+    def _master_escopo(self):
+        """Gate do Master escopado por licença. Devolve o cliente da
+        licença (dict com id/nome/cidade/slug/uf) ou None, já tendo
+        respondido o erro: 401 token inválido; 403 sem licença/aparelho
+        (token sozinho não basta mais) ou licença inválida/vencida/
+        suspensa/revogada/sem vaga, com a mensagem da validação.
+        Aparelho já ativado não consome vaga (validar_licenca)."""
+        if not self._master_ok():
+            self._send(401, {"erro": "token do master inválido"})
+            return None
+        chave = (self.headers.get("X-Licenca-Chave") or "").strip()
+        aparelho = (self.headers.get("X-Aparelho-Id") or "").strip()
+        if not chave or not aparelho:
+            self._send(403, {"erro": "Atualize e ative o Master com uma "
+                                     "licença válida para acessar as "
+                                     "solicitações da sua cidade "
+                                     "(cabeçalhos X-Licenca-Chave e "
+                                     "X-Aparelho-Id obrigatórios)."})
+            return None
+        resultado = validar_licenca(
+            chave, aparelho, self.headers.get("X-Aparelho-Nome") or "")
+        if not resultado["ok"]:
+            self._send(403, {"erro": resultado["mensagem"],
+                             "mensagem": resultado["mensagem"],
+                             "status": resultado["status"]})
+            return None
+        return resultado["cliente"]
 
     def _admin_gate(self):
         """True se pode seguir; senão já responde 503/401 e devolve False."""
@@ -824,6 +1167,23 @@ class Handler(BaseHTTPRequestHandler):
                         "SELECT COUNT(*) n FROM licencas WHERE status='ativa' "
                         "AND validade<?", (hoje,)),
                 }
+                por_cidade = [{
+                    "cliente_id": r["id"], "cliente_nome": r["nome"],
+                    "cidade": r["slug"] or "", "slug": r["slug"] or "",
+                    "cidade_nome": r["cidade"], "uf": r["uf"],
+                    "total": r["total"], "recebida": r["recebida"],
+                    "em_atendimento": r["em_atendimento"],
+                    "concluida": r["concluida"],
+                } for r in c.execute(
+                    "SELECT cl.id, cl.nome, cl.slug, cl.cidade, cl.uf, "
+                    "COUNT(s.id) AS total, "
+                    "COALESCE(SUM(s.status='recebida'),0) AS recebida, "
+                    "COALESCE(SUM(s.status='em_atendimento'),0) "
+                    "AS em_atendimento, "
+                    "COALESCE(SUM(s.status='concluida'),0) AS concluida "
+                    "FROM clientes cl LEFT JOIN solicitacoes s "
+                    "ON s.cliente_id=cl.id GROUP BY cl.id ORDER BY cl.id")]
+                solicitacoes["por_cidade"] = por_cidade
                 clientes_total = contar("SELECT COUNT(*) n FROM clientes")
                 limite_data = (_hoje() + timedelta(days=30)).isoformat()
                 proximos = [_licenca_publica(r) for r in c.execute(
@@ -832,6 +1192,8 @@ class Handler(BaseHTTPRequestHandler):
                     "ORDER BY l.validade, l.id", (hoje, limite_data))]
             return self._send(200, {
                 "solicitacoes": solicitacoes, "licencas": licencas_stats,
+                "por_cidade": por_cidade,
+                "total_geral": solicitacoes["total"],
                 "clientes_total": clientes_total,
                 "vencimentos_proximos": proximos})
         if parts == ["api", "admin", "backup"]:
@@ -847,11 +1209,21 @@ class Handler(BaseHTTPRequestHandler):
             except ValueError as e:
                 return self._send(400, {"erro": str(e)})
             with LOCK, db() as c:
+                if campos.get("slug"):
+                    if _cliente_por_slug(c, campos["slug"]) is not None:
+                        return self._send(409, {
+                            "erro": "slug já está em uso por outro cliente: "
+                                    + campos["slug"]})
+                    slug = campos["slug"]
+                else:
+                    slug = _slug_unico(c, _slug_derivado(
+                        campos["nome"], campos["cidade"]))
                 cur = c.execute(
                     "INSERT INTO clientes(nome,cidade,uf,contato,observacoes,"
-                    "criado_em) VALUES(?,?,?,?,?,?)",
+                    "slug,criado_em) VALUES(?,?,?,?,?,?,?)",
                     (campos["nome"], campos["cidade"], campos["uf"],
-                     campos["contato"], campos["observacoes"], _agora()))
+                     campos["contato"], campos["observacoes"], slug,
+                     _agora()))
                 row = c.execute("SELECT * FROM clientes WHERE id=?",
                                 (cur.lastrowid,)).fetchone()
                 cliente = _cliente_publico(c, row)
@@ -992,6 +1364,12 @@ class Handler(BaseHTTPRequestHandler):
                                 (cliente_id,)).fetchone() if cliente_id else None
                 if row is None:
                     return self._send(404, {"erro": "cliente não encontrado"})
+                if campos.get("slug"):
+                    dono = _cliente_por_slug(c, campos["slug"])
+                    if dono is not None and dono["id"] != cliente_id:
+                        return self._send(409, {
+                            "erro": "slug já está em uso por outro cliente: "
+                                    + campos["slug"]})
                 if campos:
                     atribuicoes = ", ".join(f"{campo}=?" for campo in campos)
                     c.execute(f"UPDATE clientes SET {atribuicoes} WHERE id=?",
@@ -1010,30 +1388,70 @@ class Handler(BaseHTTPRequestHandler):
                 return
             return self._admin_get(parts)
         if u.path == "/api/health":
-            return self._send(200, {"ok": True, "servico": "MedLuz"})
+            try:
+                with db() as c:
+                    cidades = [r["slug"] for r in c.execute(
+                        "SELECT slug FROM clientes WHERE slug IS NOT NULL "
+                        "AND slug<>'' ORDER BY id")]
+            except sqlite3.Error:
+                cidades = []
+            return self._send(200, {"ok": True, "servico": "MedLuz",
+                                    "cidades": cidades})
         if u.path == "/api/config":
-            return self._send(200, carregar_config())
-        if parts[:2] == ["api", "solicitacoes"] and len(parts) == 2:
-            if not self._master_ok():
-                return self._send(401, {"erro": "token do master inválido"})
             q = parse_qs(u.query)
-            sql = "SELECT * FROM solicitacoes WHERE 1=1"
-            args = []
+            slug = _normalizar_slug_param(
+                q["cidade"][0] if q.get("cidade") else "")
+            with db() as c:
+                cliente = _cliente_por_slug(c, slug) if slug else None
+                if cliente is None:
+                    # Ausente/desconhecida: fallback Medina.
+                    slug = SLUG_PADRAO
+                    cliente = _cliente_por_slug(c, slug)
+            cfg = carregar_config(slug)
+            cfg["cidade"] = slug
+            cfg["cliente_nome"] = cliente["nome"] if cliente else ""
+            return self._send(200, cfg)
+        if parts[:2] == ["api", "solicitacoes"] and len(parts) == 2:
+            cliente = self._master_escopo()
+            if cliente is None:
+                return
+            q = parse_qs(u.query)
+            sql = _SQL_SOLICITACAO + " WHERE s.cliente_id=?"
+            args = [cliente["id"]]
             if q.get("status"):
-                sql += " AND status=?"; args.append(q["status"][0])
+                sql += " AND s.status=?"; args.append(q["status"][0])
             if q.get("bairro"):
-                sql += " AND bairro LIKE ?"; args.append("%" + q["bairro"][0] + "%")
+                sql += " AND s.bairro LIKE ?"
+                args.append("%" + q["bairro"][0] + "%")
             if q.get("q"):
-                sql += " AND (rua LIKE ? OR nome LIKE ? OR protocolo LIKE ? OR telefone LIKE ?)"
+                sql += (" AND (s.rua LIKE ? OR s.nome LIKE ? "
+                        "OR s.protocolo LIKE ? OR s.telefone LIKE ?)")
                 args += ["%" + q["q"][0] + "%"] * 4
-            sql += " ORDER BY id DESC LIMIT 500"
+            sql += " ORDER BY s.id DESC LIMIT 500"
             with db() as c:
                 rows = c.execute(sql, args).fetchall()
-            return self._send(200, {"solicitacoes": [row_dict(r) for r in rows]})
+            return self._send(200, {
+                "solicitacoes": [row_dict(r) for r in rows],
+                "cidade": cliente["slug"], "cliente_id": cliente["id"],
+                "cliente_nome": cliente["nome"]})
         if parts[:2] == ["api", "solicitacoes"] and len(parts) == 3:
-            with db() as c:
-                r = c.execute("SELECT * FROM solicitacoes WHERE protocolo=?",
-                              (parts[2],)).fetchone()
+            # Com cabeçalhos do Master: detalhe escopado pela licença
+            # (outra cidade = 404). Sem eles: consulta pública do morador
+            # por protocolo, como antes.
+            if any(self.headers.get(h) for h in
+                   ("X-Master-Token", "X-Licenca-Chave", "X-Aparelho-Id")):
+                cliente = self._master_escopo()
+                if cliente is None:
+                    return
+                with db() as c:
+                    r = c.execute(
+                        _SQL_SOLICITACAO
+                        + " WHERE s.protocolo=? AND s.cliente_id=?",
+                        (parts[2], cliente["id"])).fetchone()
+            else:
+                with db() as c:
+                    r = c.execute(_SQL_SOLICITACAO + " WHERE s.protocolo=?",
+                                  (parts[2],)).fetchone()
             if not r:
                 return self._send(404, {"erro": "protocolo não encontrado"})
             return self._send(200, row_dict(r, com_foto=True))
@@ -1066,8 +1484,17 @@ class Handler(BaseHTTPRequestHandler):
         for campo in ("rua", "bairro", "tipo", "nome", "telefone"):
             if not str(data.get(campo) or "").strip():
                 return self._send(400, {"erro": f"campo obrigatório: {campo}"})
+        # Cidade (slug) opcional: apps antigos sem o campo vão para Medina.
+        slug = _normalizar_slug_param(data.get("cidade")) or SLUG_PADRAO
+        with db() as c:
+            cliente = _cliente_por_slug(c, slug)
+        if cliente is None:
+            return self._send(400, {
+                "erro": f"cidade inválida: {slug}. Confira a cidade "
+                        "selecionada e tente novamente."})
         tipos_aceitos = set(TIPOS_VALIDOS) | {
-            t.get("valor") for t in carregar_config().get("tipos_problema") or []
+            t.get("valor")
+            for t in carregar_config(slug).get("tipos_problema") or []
             if isinstance(t, dict)}
         if data["tipo"] not in tipos_aceitos:
             return self._send(400, {"erro": "tipo inválido"})
@@ -1077,17 +1504,26 @@ class Handler(BaseHTTPRequestHandler):
         agora = datetime.now().isoformat(timespec="seconds")
         with LOCK, db() as c:
             cur = c.execute(
-                """INSERT INTO solicitacoes(protocolo,rua,numero,bairro,referencia,tipo,
+                """INSERT INTO solicitacoes(protocolo,cliente_id,rua,numero,bairro,referencia,tipo,
                    nome,telefone,latitude,longitude,foto,status,criado_em,atualizado_em)
-                   VALUES('',?,?,?,?,?,?,?,?,?,?,'recebida',?,?)""",
-                (str(data["rua"]).strip(), str(data.get("numero") or "").strip(),
+                   VALUES('',?,?,?,?,?,?,?,?,?,?,?,'recebida',?,?)""",
+                (cliente["id"],
+                 str(data["rua"]).strip(), str(data.get("numero") or "").strip(),
                  str(data["bairro"]).strip(), str(data.get("referencia") or "").strip(),
                  data["tipo"], str(data["nome"]).strip(), str(data["telefone"]).strip(),
                  data.get("latitude"), data.get("longitude"), foto, agora, agora))
-            protocolo = "ML-%s-%04d" % (datetime.now().strftime("%Y%m%d"), cur.lastrowid)
+            # Medina mantém o formato histórico; outras cidades ganham o
+            # slug como prefixo (ex.: ML-ITAOBIM-20261231-0007).
+            prefixo = "ML" if slug == SLUG_PADRAO else \
+                "ML-" + slug.replace("-", "").upper()
+            protocolo = "%s-%s-%04d" % (
+                prefixo, datetime.now().strftime("%Y%m%d"), cur.lastrowid)
             c.execute("UPDATE solicitacoes SET protocolo=? WHERE id=?",
                       (protocolo, cur.lastrowid))
-        return self._send(201, {"protocolo": protocolo, "status": "recebida"})
+        return self._send(201, {"protocolo": protocolo, "status": "recebida",
+                                "cidade": slug,
+                                "cliente_id": cliente["id"],
+                                "cliente_nome": cliente["nome"]})
 
     def do_PUT(self):
         u = urlparse(self.path)
@@ -1098,17 +1534,40 @@ class Handler(BaseHTTPRequestHandler):
             return self._admin_put(parts)
         if u.path != "/api/config":
             return self._send(404, {"erro": "rota não encontrada"})
-        if not self._master_ok() and not self._admin_token_ok():
-            return self._send(401, {"erro": "token do master inválido"})
+        q = parse_qs(u.query)
+        slug_param = _normalizar_slug_param(
+            q["cidade"][0] if q.get("cidade") else "")
+        if self._admin_token_ok():
+            # Admin edita qualquer cidade; sem ?cidade=, Medina (legado).
+            slug = slug_param or SLUG_PADRAO
+            with db() as c:
+                cliente = _cliente_por_slug(c, slug)
+            if cliente is None:
+                return self._send(404, {
+                    "erro": f"cidade não encontrada: {slug}"})
+        else:
+            # Master: token + licença, e só a config da própria cidade.
+            # Sem ?cidade=, edita a cidade da licença (não Medina).
+            cliente = self._master_escopo()
+            if cliente is None:
+                return
+            if slug_param and slug_param != cliente["slug"]:
+                return self._send(403, {
+                    "erro": "Sua licença só pode alterar a configuração "
+                            f"de {cliente['cidade'] or cliente['slug']}."})
+            slug = cliente["slug"]
         data = self._body()
         if data is None:
             return self._send(400, {"erro": "JSON inválido"})
         with LOCK:
             try:
-                cfg = mesclar_config(carregar_config(), data)
+                cfg = mesclar_config(carregar_config(slug), data)
             except ValueError as e:
                 return self._send(400, {"erro": str(e)})
-            salvar_config(cfg)
+            salvar_config(cfg, slug)
+        cfg = dict(cfg)
+        cfg["cidade"] = slug
+        cfg["cliente_nome"] = cliente["nome"]
         return self._send(200, cfg)
 
     def do_PATCH(self):
@@ -1116,18 +1575,23 @@ class Handler(BaseHTTPRequestHandler):
         parts = [unquote(p) for p in u.path.split("/") if p]
         if parts[:2] != ["api", "solicitacoes"] or len(parts) != 3:
             return self._send(404, {"erro": "rota não encontrada"})
-        if not self._master_ok():
-            return self._send(401, {"erro": "token do master inválido"})
+        cliente = self._master_escopo()
+        if cliente is None:
+            return
         data = self._body() or {}
         if data.get("status") not in STATUS_VALIDOS:
             return self._send(400, {"erro": "status inválido"})
         agora = datetime.now().isoformat(timespec="seconds")
         with db() as c:
-            cur = c.execute("UPDATE solicitacoes SET status=?, atualizado_em=? WHERE protocolo=?",
-                            (data["status"], agora, parts[2]))
+            # Escopado pelo cliente da licença: solicitação de outra
+            # cidade responde 404, igual a protocolo inexistente.
+            cur = c.execute(
+                "UPDATE solicitacoes SET status=?, atualizado_em=? "
+                "WHERE protocolo=? AND cliente_id=?",
+                (data["status"], agora, parts[2], cliente["id"]))
             if cur.rowcount == 0:
                 return self._send(404, {"erro": "protocolo não encontrado"})
-            r = c.execute("SELECT * FROM solicitacoes WHERE protocolo=?",
+            r = c.execute(_SQL_SOLICITACAO + " WHERE s.protocolo=?",
                           (parts[2],)).fetchone()
         return self._send(200, row_dict(r))
 
