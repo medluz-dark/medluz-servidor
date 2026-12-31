@@ -9,3 +9,12 @@ services:
     envVars:
       - key: MEDLUZ_MASTER_TOKEN
         generateValue: true
+      # Token do painel admin (X-Admin-Token). sync: false = o valor é
+      # informado manualmente no Render (usar o mesmo de ~/workspace/medluz/.admin-token).
+      - key: MEDLUZ_ADMIN_TOKEN
+        sync: false
+      # Segredo HMAC que assina as chaves de licença. Manter estável:
+      # trocá-lo invalida a recuperação de chaves após perda do banco.
+      # Se ficar vazio, o servidor usa MEDLUZ_ADMIN_TOKEN como fallback.
+      - key: MEDLUZ_LICENSE_SECRET
+        sync: false
